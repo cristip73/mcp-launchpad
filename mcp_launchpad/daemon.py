@@ -19,7 +19,7 @@ from mcp.client.stdio import stdio_client
 from mcp.client.streamable_http import streamable_http_client
 
 from .config import Config, ServerConfig, load_config
-from .connection import SSE_READ_TIMEOUT, OAuthRequiredError
+from .connection import SSE_READ_TIMEOUT, OAuthRequiredError, list_all_tools
 from .http_client import build_http_client
 from .ipc import IPCMessage, create_ipc_server
 from .oauth import get_oauth_manager
@@ -819,7 +819,7 @@ class Daemon:
         available_tools: list[ToolInfo] = []
         tool_exists = False
         try:
-            tools_result = await server_state.session.list_tools()
+            all_tools = await list_all_tools(server_state.session)
             available_tools = [
                 ToolInfo(
                     server=server_name,
@@ -829,7 +829,7 @@ class Daemon:
                     or getattr(t, "inputSchema", None)
                     or {},
                 )
-                for t in tools_result.tools
+                for t in all_tools
             ]
             tool_exists = any(t.name == tool_name for t in available_tools)
         except Exception as e:
@@ -947,7 +947,7 @@ class Daemon:
         if server_state.session is None:
             raise RuntimeError(f"Server '{server_name}' session is not available")
 
-        result = await server_state.session.list_tools()
+        all_tools = await list_all_tools(server_state.session)
         tools = [
             {
                 "name": tool.name,
@@ -956,7 +956,7 @@ class Daemon:
                 or getattr(tool, "inputSchema", None)
                 or {},
             }
-            for tool in result.tools
+            for tool in all_tools
         ]
         return {"tools": tools}
 

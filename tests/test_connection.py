@@ -425,3 +425,45 @@ class TestConnectionManagerOAuth:
 
             # Should NOT be an OAuthRequiredError - network errors are passed through
             assert not isinstance(excinfo.value, OAuthRequiredError)
+
+
+class TestListAllToolsPagination:
+    """list_all_tools follows next_cursor across pages (ElevenLabs MCP: 4 pages)."""
+
+    async def test_follows_cursor_until_empty(self):
+        from unittest.mock import AsyncMock, MagicMock
+
+        from mcp_launchpad.connection import list_all_tools
+
+        def page(names, cursor):
+            r = MagicMock()
+            r.tools = [MagicMock(name=n) for n in names]
+            for t, n in zip(r.tools, names):
+                t.name = n
+            r.next_cursor = cursor
+            return r
+
+        session = MagicMock()
+        session.list_tools = AsyncMock(
+            side_effect=[page(["a", "b"], "c1"), page(["c"], "c2"), page(["d"], None)]
+        )
+        tools = await list_all_tools(session)
+        assert [t.name for t in tools] == ["a", "b", "c", "d"]
+        assert session.list_tools.await_count == 3
+        assert session.list_tools.await_args_list[1].kwargs["params"].cursor == "c1"
+
+    async def test_single_page(self):
+        from unittest.mock import AsyncMock, MagicMock
+
+        from mcp_launchpad.connection import list_all_tools
+
+        r = MagicMock()
+        t = MagicMock()
+        t.name = "only"
+        r.tools = [t]
+        r.next_cursor = None
+        session = MagicMock()
+        session.list_tools = AsyncMock(return_value=r)
+        tools = await list_all_tools(session)
+        assert [x.name for x in tools] == ["only"]
+        assert session.list_tools.await_count == 1

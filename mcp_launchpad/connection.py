@@ -20,6 +20,33 @@ from mcp.types import Tool
 
 from .config import Config, ServerConfig
 
+
+MAX_TOOL_PAGES = 50
+
+
+async def list_all_tools(session: ClientSession) -> list[Tool]:
+    """Read every page of tools/list, not only the first one.
+
+    Servers may paginate (ElevenLabs MCP: 275 tools in 4 pages of ~72). The SDK
+    returns one page per request; follow next_cursor until it is empty.
+    """
+    from mcp.types import PaginatedRequestParams
+
+    def _cursor(result: Any) -> str | None:
+        value = getattr(result, "next_cursor", None)
+        return value if isinstance(value, str) and value else None
+
+    result = await session.list_tools()
+    tools: list[Tool] = list(result.tools)
+    cursor = _cursor(result)
+    pages = 1
+    while cursor and pages < MAX_TOOL_PAGES:
+        result = await session.list_tools(params=PaginatedRequestParams(cursor=cursor))
+        tools.extend(result.tools)
+        cursor = _cursor(result)
+        pages += 1
+    return tools
+
 # Logger for connection management
 logger = logging.getLogger("mcpl.connection")
 
@@ -433,7 +460,7 @@ class ConnectionManager:
     async def list_tools(self, server_name: str) -> list[ToolInfo]:
         """List all tools from a specific server."""
         async with self.connect(server_name) as session:
-            result = await session.list_tools()
+            tools = await list_all_tools(session)
             return [
                 ToolInfo(
                     server=server_name,
@@ -447,7 +474,7 @@ class ConnectionManager:
                     or getattr(tool, "inputSchema", None)
                     or {},
                 )
-                for tool in result.tools
+                for tool in tools
             ]
 
     async def call_tool(
