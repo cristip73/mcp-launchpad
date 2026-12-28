@@ -18,6 +18,7 @@ import sys
 from contextlib import asynccontextmanager, contextmanager
 from pathlib import Path
 from typing import Any, AsyncIterator, Callable, Generator
+from urllib.parse import urlparse
 
 import keyring
 from cryptography.fernet import Fernet, InvalidToken
@@ -452,6 +453,38 @@ class TokenStore:
         self._update_encrypted_file(TOKENS_FILE, _mutate)
 
         logger.debug(f"Stored token for {resource}")
+
+    def lookup_keys(self, server_url: str) -> list[str]:
+        """Keys a server's token may live under, in lookup order.
+
+        The exact server URL, then its base URL (scheme + host): many servers
+        announce the base URL as their resource.
+        """
+        parsed = urlparse(server_url)
+        keys = [server_url, f"{parsed.scheme}://{parsed.netloc}"]
+        return list(dict.fromkeys(self._normalize_resource(k) for k in keys))
+
+    def set_login_token(self, server_url: str, resource: str, token: TokenSet) -> None:
+        """Store the token of a new login where lookups for the server find it.
+
+        That is the announced resource, or the server URL when lookups would
+        not try the resource. A token under a key tried earlier would hide the
+        new one, so it is dropped in the same write.
+        """
+        keys = self.lookup_keys(server_url)
+        key = self._normalize_resource(resource)
+        if key not in keys:
+            key = keys[0]
+
+        def _mutate(tokens_data: dict[str, Any]) -> bool:
+            for earlier in keys[: keys.index(key)]:
+                tokens_data.pop(earlier, None)
+            tokens_data[key] = token.to_dict()
+            return True
+
+        self._update_encrypted_file(TOKENS_FILE, _mutate)
+
+        logger.debug(f"Stored login token for {server_url} under {key}")
 
     def delete_token(self, resource: str) -> bool:
         """Delete token for a resource.

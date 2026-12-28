@@ -12,7 +12,6 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable
-from urllib.parse import urlparse
 
 from .discovery import DiscoveryError, OAuthConfig, discover_oauth_config
 from .flow import OAuthFlow, OAuthFlowError, TokenExchangeError, refresh_token, revoke_token
@@ -197,41 +196,30 @@ class OAuthManager:
         """Get the token store."""
         return self._store
 
-    def _lookup_token(self, server_url: str) -> TokenSet | None:
-        """Look up token with fallback to base URL.
+    def _find_token(self, server_url: str) -> tuple[str, TokenSet] | None:
+        """Find a server's token and the store key it lives under.
 
-        Tries multiple lookup strategies:
-        1. Exact server URL match
-        2. Base URL (scheme + netloc) match for resource URI compatibility
-
-        This handles the case where tokens are stored by resource URI
-        (e.g., https://mcp.notion.com) but lookups use the full server URL
-        (e.g., https://mcp.notion.com/mcp).
+        Tries the exact server URL, then the base URL (scheme + netloc), since
+        tokens are stored by resource URI (e.g., https://mcp.notion.com) but
+        looked up by server URL (e.g., https://mcp.notion.com/mcp).
 
         Args:
             server_url: The MCP server URL
 
         Returns:
-            TokenSet if found, None otherwise
+            (store key, TokenSet) if found, None otherwise
         """
-        # Try exact URL match first
-        token = self._store.get_token(server_url)
-        if token is not None:
-            logger.debug(f"Token found for exact URL: {server_url}")
-            return token
-
-        # If not found, try base URL (scheme + netloc) for resource URI match
-        parsed = urlparse(server_url)
-        base_url = f"{parsed.scheme}://{parsed.netloc}"
-        if base_url != server_url:  # Only try if different
-            token = self._store.get_token(base_url)
+        for key in self._store.lookup_keys(server_url):
+            token = self._store.get_token(key)
             if token is not None:
-                logger.debug(
-                    f"Token found using base URL fallback: {base_url} "
-                    f"(original: {server_url})"
-                )
+                logger.debug(f"Token for {server_url} found under {key}")
+                return key, token
+        return None
 
-        return token
+    def _lookup_token(self, server_url: str) -> TokenSet | None:
+        """Look up a server's token (see _find_token)."""
+        found = self._find_token(server_url)
+        return found[1] if found else None
 
     def has_valid_token(self, server_url: str) -> bool:
         """Check if we have a valid (non-expired) token for a server.
@@ -544,6 +532,7 @@ class OAuthManager:
     async def _do_refresh(
         self,
         server_url: str,
+        store_key: str,
         token: TokenSet,
         client_id: str | None = None,
         client_secret: str | None = None,
@@ -552,6 +541,7 @@ class OAuthManager:
 
         Args:
             server_url: The MCP server URL
+            store_key: The key the current token was found under
             token: The current stored token (must have a refresh token)
             client_id: Configured client id, used when the store has no client
                 for this authorization server (servers without DCR)
@@ -605,9 +595,9 @@ class OAuthManager:
         if not new_token.has_refresh_token() and token.has_refresh_token():
             new_token.refresh_token = token.refresh_token
 
-        # Save under resource_uri (canonical key), not server_url
-        # to avoid duplicate entries in token store
-        store_key = oauth_config.resource_uri or server_url
+        # Replace the token we redeemed, wherever it lives. The announced
+        # resource can change after login; saving under it would leave the
+        # consumed refresh token in place, still found first by lookups.
         self._store.set_token(store_key, new_token)
         logger.info(f"Token refreshed for {store_key}")
         return new_token
@@ -644,13 +634,20 @@ class OAuthManager:
 
         async with self._refresh_lock() as locked:
             # Re-read under the lock: another process may have refreshed already
-            token = self._lookup_token(server_url)
-            if token is None or not self._needs_refresh(token, rejected_access_token):
+            found = self._find_token(server_url)
+            if found is None:
+                return None
+            store_key, token = found
+            if not self._needs_refresh(token, rejected_access_token):
                 return token
             if not token.has_refresh_token() or not locked:
                 return token
             new_token = await self._do_refresh(
-                server_url, token, client_id=client_id, client_secret=client_secret
+                server_url,
+                store_key,
+                token,
+                client_id=client_id,
+                client_secret=client_secret,
             )
             return new_token or token
 
@@ -706,15 +703,22 @@ class OAuthManager:
             return False
 
         async with self._refresh_lock() as locked:
-            token = self._lookup_token(server_url)
-            if token is None or not token.has_refresh_token() or not locked:
+            found = self._find_token(server_url)
+            if found is None or not locked:
+                return False
+            store_key, token = found
+            if not token.has_refresh_token():
                 return False
             if min_remaining_seconds is not None and not token.is_expired(
                 buffer_seconds=min_remaining_seconds
             ):
                 return True
             new_token = await self._do_refresh(
-                server_url, token, client_id=client_id, client_secret=client_secret
+                server_url,
+                store_key,
+                token,
+                client_id=client_id,
+                client_secret=client_secret,
             )
             return new_token is not None
 
@@ -730,7 +734,8 @@ class OAuthManager:
         Returns:
             True if token was deleted, False if not found
         """
-        deleted = self._store.delete_token(server_url)
+        found = self._find_token(server_url)
+        deleted = found is not None and self._store.delete_token(found[0])
         if deleted:
             logger.info(f"Logged out from {server_url}")
         return deleted
@@ -749,9 +754,10 @@ class OAuthManager:
             True if token was deleted, False if not found
         """
         # Get token before deleting
-        token = self._lookup_token(server_url)
-        if token is None:
+        found = self._find_token(server_url)
+        if found is None:
             return False
+        store_key, token = found
 
         # Try to get OAuth config for revocation
         oauth_config = self._oauth_configs.get(server_url)
@@ -763,36 +769,44 @@ class OAuthManager:
                 logger.debug(f"Could not discover OAuth config for revocation: {e}")
                 oauth_config = None
 
+        # A token under the announced resource is this server's too; left
+        # behind, it would be found next and undo the logout
+        resource = (oauth_config.resource_uri if oauth_config else None) or token.resource
+        tokens = {store_key: token}
+        for key in self._store.lookup_keys(server_url):
+            if key == resource.rstrip("/").lower():
+                other = self._store.get_token(key)
+                if other is not None:
+                    tokens[key] = other
+
         # Attempt server-side revocation if we have config
         if oauth_config and oauth_config.auth_server_metadata.supports_revocation():
             auth_server = oauth_config.auth_server_metadata.issuer
             # Same selection as refresh: the client that obtained this token
-            client = self._lookup_client(
-                auth_server, oauth_config.resource_uri or token.resource
-            )
+            client = self._lookup_client(auth_server, resource)
 
             if client:
-                # Revoke access token
-                await revoke_token(
-                    oauth_config.auth_server_metadata,
-                    client,
-                    token.access_token,
-                    token_type_hint="access_token",
-                )
-
-                # Revoke refresh token if present
-                if token.has_refresh_token():
+                for revoked in tokens.values():
+                    # Revoke access token
                     await revoke_token(
                         oauth_config.auth_server_metadata,
                         client,
-                        token.refresh_token,  # type: ignore
-                        token_type_hint="refresh_token",
+                        revoked.access_token,
+                        token_type_hint="access_token",
                     )
 
-        # Always delete local token (and the client recorded for it)
-        deleted = self._store.delete_token(server_url)
+                    # Revoke refresh token if present
+                    if revoked.has_refresh_token():
+                        await revoke_token(
+                            oauth_config.auth_server_metadata,
+                            client,
+                            revoked.refresh_token,  # type: ignore
+                            token_type_hint="refresh_token",
+                        )
+
+        # Always delete local tokens (and the client recorded for them)
+        deleted = any([self._store.delete_token(key) for key in tokens])
         try:
-            resource = (oauth_config.resource_uri if oauth_config else None) or token.resource
             if resource:
                 self._store.delete_client_for_resource(resource)
         except Exception as e:  # pragma: no cover - best effort
