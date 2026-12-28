@@ -105,7 +105,7 @@ class TestLocalhostCallbackServer:
         server = LocalhostCallbackServer(timeout=5)
         redirect_uri = await server.start()
 
-        assert redirect_uri.startswith("http://127.0.0.1:")
+        assert redirect_uri.startswith("http://localhost:")
         assert "/callback" in redirect_uri
         assert server.port > 0
 
@@ -115,7 +115,7 @@ class TestLocalhostCallbackServer:
     async def test_context_manager(self) -> None:
         """Test server works as async context manager."""
         async with LocalhostCallbackServer(timeout=5) as server:
-            assert server.redirect_uri.startswith("http://127.0.0.1:")
+            assert server.redirect_uri.startswith("http://localhost:")
             assert server.port > 0
 
     @pytest.mark.asyncio
