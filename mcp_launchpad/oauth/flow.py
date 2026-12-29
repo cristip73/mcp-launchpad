@@ -743,7 +743,9 @@ class OAuthFlow:
                 async with self.token_store.refresh_lock() as locked:
                     if not locked:
                         logger.warning("OAuth lock busy; publishing the new login anyway")
-                    self.token_store.set_token(oauth_config.resource_uri, token)
+                    self.token_store.set_login_token(
+                        self.server_url, oauth_config.resource_uri, token
+                    )
                     self.token_store.set_client_for_resource(
                         oauth_config.resource_uri, used_client, issuer=issuer
                     )
